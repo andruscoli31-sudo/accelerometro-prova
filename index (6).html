@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Registrazione accelerometro - prova</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; background: #111; color: #eee; }
+  h1 { font-size: 20px; margin: 4px 0 12px; }
+  label { display: block; margin-top: 10px; font-size: 14px; }
+  input { width: 100%; box-sizing: border-box; padding: 10px; font-size: 18px; border-radius: 8px; border: 1px solid #444; background: #222; color: #fff; }
+  button { width: 100%; padding: 14px; margin-top: 12px; font-size: 18px; border: none; border-radius: 8px; background: #2d6cdf; color: #fff; }
+  button:disabled { background: #444; }
+  .stop { background: #c0392b; }
+  .box { margin-top: 14px; padding: 12px; border-radius: 8px; background: #1d1d1d; font-size: 15px; line-height: 1.5; }
+  .alert { color: #ff8a80; }
+  .ok { color: #a5d6a7; }
+</style>
+</head>
+<body>
+<h1>Registrazione accelerometro (prova)</h1>
+
+<label for="codice">Codice paziente (formato PT_ e tre cifre, es. PT_001)</label>
+<input id="codice" placeholder="PT_001" autocomplete="off">
+
+<button id="avvia">Avvia</button>
+<button id="ferma" class="stop" disabled>Ferma e scarica CSV</button>
+
+<div class="box" id="stato">Inserisci il codice e premi Avvia. Lascia lo schermo acceso e la pagina in primo piano.</div>
+
+<script>
+const FORMATO = /^PT_\d{3}$/;
+let attiva = false;
+let campioni = [];
+let t0 = null;
+let ultimo = null;
+let buchi = 0;
+let maxBuco = 0;
+let wakeLock = null;
+let codiceSessione = "";
+let inizioData = null;
+
+const $ = id => document.getElementById(id);
+
+function aggiornaStato(extra = "") {
+  const durata = t0 ? ((performance.now() - t0) / 1000).toFixed(0) : 0;
+  const freq = campioni.length > 1 && t0
+    ? (campioni.length / ((performance.now() - t0) / 1000)).toFixed(1)
+    : "-";
+  const avviso = buchi > 0
+    ? `<div class="alert">Buchi sopra 20 ms: ${buchi} (max ${maxBuco.toFixed(0)} ms)</div>`
+    : `<div class="ok">Nessun buco sopra 20 ms finora</div>`;
+  $("stato").innerHTML =
+    `Codice: <b>${codiceSessione}</b><br>` +
+    `Durata: ${durata} s<br>` +
+    `Campioni: ${campioni.length}<br>` +
+    `Frequenza media: ${freq} Hz<br>` +
+    avviso + (extra ? `<br>${extra}` : "");
+}
+
+function gestisciMovimento(e) {
+  if (!attiva) return;
+  const ora = performance.now();
+  const a = e.acceleration;               // accelerazione lineare (senza gravità)
+  const g = e.accelerationIncludingGravity; // con gravità
+  if (!a || !g) return;
+  if (ultimo !== null) {
+    const dt = ora - ultimo;
+    if (dt > 20) { buchi++; maxBuco = Math.max(maxBuco, dt); }
+  }
+  ultimo = ora;
+  campioni.push({
+    t_ms: ora,
+    ax: a.x, ay: a.y, az: a.z,
+    gx: g.x, gy: g.y, gz: g.z
+  });
+}
+
+async function attivaSchermo() {
+  try {
+    if ("wakeLock" in navigator) {
+      wakeLock = await navigator.wakeLock.request("screen");
+    }
+  } catch (err) {
+    console.warn("Wake lock non disponibile", err);
+  }
+}
+
+async function richiediPermessoSensori() {
+  // iOS richiede un permesso esplicito; Android di solito no.
+  if (typeof DeviceMotionEvent !== "undefined" &&
+      typeof DeviceMotionEvent.requestPermission === "function") {
+    const esito = await DeviceMotionEvent.requestPermission();
+    return esito === "granted";
+  }
+  return true;
+}
+
+$("avvia").addEventListener("click", async () => {
+  const codice = $("codice").value.trim();
+  if (!FORMATO.test(codice)) {
+    alert("Codice non valido. Usa il formato PT_ seguito da tre cifre, es. PT_001.");
+    return;
+  }
+  if (!("DeviceMotionEvent" in window)) {
+    alert("Questo browser non supporta i sensori di movimento.");
+    return;
+  }
+  const permesso = await richiediPermessoSensori();
+  if (!permesso) {
+    alert("Permesso ai sensori negato.");
+    return;
+  }
+  codiceSessione = codice;
+  inizioData = new Date();
+  campioni = [];
+  buchi = 0;
+  maxBuco = 0;
+  ultimo = null;
+  t0 = performance.now();
+  attiva = true;
+  window.addEventListener("devicemotion", gestisciMovimento);
+  await attivaSchermo();
+  $("avvia").disabled = true;
+  $("ferma").disabled = false;
+  $("codice").disabled = true;
+  aggiornaStato("Registrazione in corso...");
+  timer = setInterval(() => aggiornaStato("Registrazione in corso..."), 1000);
+});
+
+let timer = null;
+
+$("ferma").addEventListener("click", () => {
+  attiva = false;
+  window.removeEventListener("devicemotion", gestisciMovimento);
+  clearInterval(timer);
+  if (wakeLock) { wakeLock.release(); wakeLock = null; }
+  scaricaCsv();
+  $("avvia").disabled = false;
+  $("ferma").disabled = true;
+  $("codice").disabled = false;
+  aggiornaStato("Registrazione fermata. File CSV scaricato.");
+});
+
+// Se la pagina va in secondo piano, la registrazione viene interrotta e lo segnaliamo.
+document.addEventListener("visibilitychange", () => {
+  if (attiva && document.visibilityState === "hidden") {
+    buchi++;
+    maxBuco = Math.max(maxBuco, 99999);
+  }
+});
+
+function scaricaCsv() {
+  const righe = ["t_ms,ax,ay,az,gx,gy,gz"];
+  for (const c of campioni) {
+    righe.push([c.t_ms, c.ax, c.ay, c.az, c.gx, c.gy, c.gz]
+      .map(v => (v === null || v === undefined) ? "" : v).join(","));
+  }
+  const nome = `${codiceSessione}_${inizioData.toISOString().replace(/[:.]/g, "-")}.csv`;
+  const blob = new Blob([righe.join("\n")], { type: "text/csv" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = nome;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+</script>
+</body>
+</html>
