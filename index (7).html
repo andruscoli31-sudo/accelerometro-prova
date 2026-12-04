@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Registrazione accelerometro - prova</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; background: #111; color: #eee; max-width: 640px; margin-left: auto; margin-right: auto; }
+  h1 { font-size: 20px; margin: 4px 0 12px; }
+  h2 { font-size: 17px; margin: 22px 0 8px; border-bottom: 1px solid #333; padding-bottom: 4px; }
+  label { display: block; margin-top: 10px; font-size: 14px; }
+  input { width: 100%; box-sizing: border-box; padding: 10px; font-size: 18px; border-radius: 8px; border: 1px solid #444; background: #222; color: #fff; }
+  button { width: 100%; padding: 14px; margin-top: 10px; font-size: 17px; border: none; border-radius: 8px; background: #2d6cdf; color: #fff; }
+  button:disabled { background: #444; }
+  .stop { background: #c0392b; }
+  .pausa { background: #b7791f; }
+  .piccolo { width: auto; padding: 8px 12px; margin: 4px 6px 0 0; font-size: 14px; }
+  .box { margin-top: 14px; padding: 12px; border-radius: 8px; background: #1d1d1d; font-size: 15px; line-height: 1.5; }
+  .alert { color: #ff8a80; }
+  .ok { color: #a5d6a7; }
+  canvas { width: 100%; height: 180px; background: #1a1a1a; border-radius: 8px; display: block; margin-top: 10px; }
+  .riga { padding: 10px; background: #1d1d1d; border-radius: 8px; margin-top: 8px; font-size: 14px; line-height: 1.5; }
+</style>
+</head>
+<body>
+<h1>Registrazione accelerometro (prova)</h1>
+
+<label for="codice">Codice paziente (PT_ e tre cifre, es. PT_001)</label>
+<input id="codice" placeholder="PT_001" autocomplete="off">
+
+<button id="avvia">Avvia</button>
+<button id="pausa" class="pausa" disabled>Pausa</button>
+<button id="ferma" class="stop" disabled>Ferma e salva</button>
+
+<div class="box" id="stato">Inserisci il codice e premi Avvia. Tieni lo schermo acceso e la pagina in primo piano.</div>
+
+<h2>Oscillazione (accelerazione lineare, ultimi 8 s)</h2>
+<canvas id="grafico" width="640" height="360"></canvas>
+
+<h2>Storico</h2>
+<div id="storico"><div class="riga">Nessuna registrazione salvata.</div></div>
+
+<script>
+const FORMATO = /^PT_\d{3}$/;
+const FINESTRA_S = 8;
+
+let attiva = false;
+let inPausa = false;
+let campioni = [];
+let storicoBuffer = [];        // ultimi campioni per il grafico (magnitudine)
+let t0 = null;
+let ultimo = null;
+let buchi = 0;
+let maxBuco = 0;
+let pauseNum = 0;
+let wakeLock = null;
+let codiceSessione = "";
+let inizioData = null;
+let timer = null;
+
+const $ = id => document.getElementById(id);
+
+// ---------- Database locale (IndexedDB) per lo storico ----------
+const DB_NOME = "accelerometro";
+function apriDb() {
+  return new Promise((ok, ko) => {
+    const req = indexedDB.open(DB_NOME, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore("sessioni", { keyPath: "id", autoIncrement: true });
+    req.onsuccess = () => ok(req.result);
+    req.onerror = () => ko(req.error);
+  });
+}
+async function salvaSessione(dati) {
+  const db = await apriDb();
+  return new Promise((ok, ko) => {
+    const tx = db.transaction("sessioni", "readwrite");
+    tx.objectStore("sessioni").add(dati);
+    tx.oncomplete = () => ok();
+    tx.onerror = () => ko(tx.error);
+  });
+}
+async function elencaSessioni() {
+  const db = await apriDb();
+  return new Promise((ok, ko) => {
+    const req = db.transaction("sessioni").objectStore("sessioni").getAll();
+    req.onsuccess = () => ok(req.result.reverse());
+    req.onerror = () => ko(req.error);
+  });
+}
+async function eliminaSessione(id) {
+  const db = await apriDb();
+  return new Promise((ok, ko) => {
+    const tx = db.transaction("sessioni", "readwrite");
+    tx.objectStore("sessioni").delete(id);
+    tx.oncomplete = () => ok();
+    tx.onerror = () => ko(tx.error);
+  });
+}
+
+async function aggiornaStorico() {
+  const lista = await elencaSessioni();
+  if (lista.length === 0) {
+    $("storico").innerHTML = '<div class="riga">Nessuna registrazione salvata.</div>';
+    return;
+  }
+  $("storico").innerHTML = "";
+  for (const s of lista) {
+    const div = document.createElement("div");
+    div.className = "riga";
+    const avviso = s.buchi > 0
+      ? `<span class="alert">${s.buchi} buchi (max ${Math.round(s.maxBuco)} ms)</span>`
+      : `<span class="ok">nessun buco</span>`;
+    div.innerHTML =
+      `<b>${s.codice}</b> · ${new Date(s.inizio).toLocaleString("it-IT")}<br>` +
+      `Durata: ${s.durata_s} s · Campioni: ${s.campioni} · Frequenza: ${s.frequenza_hz} Hz<br>` +
+      `Pause: ${s.pause} · ${avviso}<br>`;
+    const b1 = document.createElement("button");
+    b1.className = "piccolo";
+    b1.textContent = "Scarica CSV";
+    b1.onclick = () => scaricaCsv(s.codice, s.inizio, s.csv);
+    const b2 = document.createElement("button");
+    b2.className = "piccolo stop";
+    b2.textContent = "Elimina";
+    b2.onclick = async () => { if (confirm("Eliminare questa registrazione?")) { await eliminaSessione(s.id); aggiornaStorico(); } };
+    div.appendChild(b1);
+    div.appendChild(b2);
+    $("storico").appendChild(div);
+  }
+}
+
+// ---------- Stato e movimento ----------
+function aggiornaStato(extra = "") {
+  const trascorso = t0 ? (performance.now() - t0) / 1000 : 0;
+  const freq = campioni.length > 1 && trascorso > 0 ? (campioni.length / trascorso).toFixed(1) : "-";
+  const avviso = buchi > 0
+    ? `<div class="alert">Buchi sopra 20 ms: ${buchi} (max ${maxBuco.toFixed(0)} ms)</div>`
+    : `<div class="ok">Nessun buco sopra 20 ms finora</div>`;
+  $("stato").innerHTML =
+    `Codice: <b>${codiceSessione}</b> · ${inPausa ? "<b>IN PAUSA</b>" : "in corso"}<br>` +
+    `Durata: ${trascorso.toFixed(0)} s · Campioni: ${campioni.length} · Frequenza media: ${freq} Hz<br>` +
+    avviso + (extra ? `<div>${extra}</div>` : "");
+}
+
+function gestisciMovimento(e) {
+  if (!attiva || inPausa) return;
+  const ora = performance.now();
+  const a = e.acceleration;
+  const g = e.accelerationIncludingGravity;
+  if (!a || !g) return;
+  if (ultimo !== null) {
+    const dt = ora - ultimo;
+    if (dt > 20) { buchi++; maxBuco = Math.max(maxBuco, dt); }
+  }
+  ultimo = ora;
+  campioni.push({ t: ora, ax: a.x, ay: a.y, az: a.z, gx: g.x, gy: g.y, gz: g.z });
+  const mag = Math.sqrt(a.x * a.x + a.y * a.y + a.z * a.z);
+  storicoBuffer.push({ t: ora, v: mag });
+  const limite = ora - FINESTRA_S * 1000;
+  while (storicoBuffer.length && storicoBuffer[0].t < limite) storicoBuffer.shift();
+}
+
+// ---------- Grafico ----------
+function disegnaGrafico() {
+  const c = $("grafico");
+  const ctx = c.getContext("2d");
+  const w = c.width, h = c.height;
+  ctx.clearRect(0, 0, w, h);
+  // griglia
+  ctx.strokeStyle = "#2a2a2a";
+  ctx.lineWidth = 1;
+  for (let i = 1; i < 4; i++) {
+    ctx.beginPath(); ctx.moveTo(0, i * h / 4); ctx.lineTo(w, i * h / 4); ctx.stroke();
+  }
+  if (storicoBuffer.length > 1) {
+    const ultimoT = performance.now();
+    const max = Math.max(1, ...storicoBuffer.map(p => p.v));
+    ctx.strokeStyle = inPausa ? "#b7791f" : "#4fc3f7";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    storicoBuffer.forEach((p, i) => {
+      const x = w - ((ultimoT - p.t) / (FINESTRA_S * 1000)) * w;
+      const y = h - (p.v / max) * (h - 10) - 5;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    ctx.fillStyle = "#888";
+    ctx.font = "14px system-ui";
+    ctx.fillText(`max ${max.toFixed(2)} m/s²`, 8, 18);
+  }
+}
+
+function ciclo() {
+  disegnaGrafico();
+  if (attiva) aggiornaStato(inPausa ? "Registrazione in pausa." : "Registrazione in corso...");
+}
+
+// ---------- Schermo acceso ----------
+async function attivaSchermo() {
+  try { if ("wakeLock" in navigator) wakeLock = await navigator.wakeLock.request("screen"); }
+  catch (err) { console.warn("Wake lock non disponibile", err); }
+}
+async function richiediPermessoSensori() {
+  if (typeof DeviceMotionEvent !== "undefined" && typeof DeviceMotionEvent.requestPermission === "function") {
+    return (await DeviceMotionEvent.requestPermission()) === "granted";
+  }
+  return true;
+}
+
+// ---------- Controlli ----------
+$("avvia").addEventListener("click", async () => {
+  const codice = $("codice").value.trim();
+  if (!FORMATO.test(codice)) { alert("Codice non valido. Usa PT_ seguito da tre cifre, es. PT_001."); return; }
+  if (!("DeviceMotionEvent" in window)) { alert("Questo browser non supporta i sensori di movimento."); return; }
+  if (!(await richiediPermessoSensori())) { alert("Permesso ai sensori negato."); return; }
+  codiceSessione = codice;
+  inizioData = new Date();
+  campioni = []; storicoBuffer = [];
+  buchi = 0; maxBuco = 0; pauseNum = 0; ultimo = null;
+  t0 = performance.now();
+  attiva = true; inPausa = false;
+  window.addEventListener("devicemotion", gestisciMovimento);
+  await attivaSchermo();
+  $("avvia").disabled = true;
+  $("pausa").disabled = false;
+  $("ferma").disabled = false;
+  $("codice").disabled = true;
+  timer = setInterval(ciclo, 500);
+});
+
+$("pausa").addEventListener("click", () => {
+  if (!attiva) return;
+  inPausa = !inPausa;
+  if (inPausa) { pauseNum++; }
+  else { ultimo = null; } // alla ripresa non contare la pausa come buco
+  $("pausa").textContent = inPausa ? "Riprendi" : "Pausa";
+  ciclo();
+});
+
+$("ferma").addEventListener("click", async () => {
+  attiva = false;
+  window.removeEventListener("devicemotion", gestisciMovimento);
+  clearInterval(timer);
+  if (wakeLock) { wakeLock.release(); wakeLock = null; }
+  const durata = (performance.now() - t0) / 1000;
+  const freq = (campioni.length / durata).toFixed(1);
+  const csv = costruisciCsv();
+  await salvaSessione({
+    codice: codiceSessione,
+    inizio: inizioData.toISOString(),
+    durata_s: durata.toFixed(0),
+    campioni: campioni.length,
+    frequenza_hz: freq,
+    buchi, maxBuco, pause: pauseNum,
+    csv
+  });
+  $("avvia").disabled = false;
+  $("pausa").disabled = true;
+  $("pausa").textContent = "Pausa";
+  $("ferma").disabled = true;
+  $("codice").disabled = false;
+  $("stato").innerHTML = "Registrazione salvata nello storico.";
+  aggiornaStorico();
+});
+
+// Se la pagina va in secondo piano, lo segnaliamo come buco.
+document.addEventListener("visibilitychange", () => {
+  if (attiva && document.visibilityState === "hidden") {
+    buchi++; maxBuco = Math.max(maxBuco, 99999);
+    ultimo = null;
+  }
+});
+
+// ---------- CSV ----------
+function costruisciCsv() {
+  const righe = ["t_ms,ax,ay,az,gx,gy,gz"];
+  for (const c of campioni) {
+    righe.push([c.t, c.ax, c.ay, c.az, c.gx, c.gy, c.gz].map(v => (v == null ? "" : v)).join(","));
+  }
+  return righe.join("\n");
+}
+function scaricaCsv(codice, inizio, csv) {
+  const nome = `${codice}_${inizio.replace(/[:.]/g, "-")}.csv`;
+  const blob = new Blob([csv], { type: "text/csv" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = nome;
+  document.body.appendChild(a); a.click(); a.remove();
+  URL.revokeObjectURL(url);
+}
+
+aggiornaStorico();
+disegnaGrafico();
+</script>
+</body>
+</html>
